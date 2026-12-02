@@ -25,6 +25,11 @@ test('Ring of 12 starts and answers its status routes without keys', async () =>
   const env = { ...process.env, PORT };
   delete env.LLM_API_KEY;
   delete env.FIREWORKS_API_KEY;
+  delete env.MIMO_API_KEY;
+  delete env.DEEPSEEK_API_KEY;
+  delete env.GEMINI_API_KEY;
+  delete env.XAI_API_KEY;
+  delete env.DEEPAI_API_KEY;
   const child = spawn(process.execPath, [path.join(__dirname, 'start.js')], { env, stdio: ['ignore', 'pipe', 'pipe'] });
   try {
     await waitForListen(child);
@@ -36,6 +41,8 @@ test('Ring of 12 starts and answers its status routes without keys', async () =>
     assert.equal(body.llmConfigured, false);
     const quota = await fetch(`http://127.0.0.1:${PORT}/quota`);
     assert.equal(quota.status, 200);
+    const quotaBody = await quota.json();
+    assert.deepEqual(quotaBody.providers, []);
   } finally {
     child.kill();
   }

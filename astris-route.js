@@ -10,12 +10,16 @@ module.exports = function (app) {
   const clean = (v, n) => String(v == null ? '' : v).replace(/[\u0000-\u001f]+/g, ' ').slice(0, n);
   const SYSTEM = 'You are Astris, keeper of the Galactic Record, librarian of 4,300 short poems, one for each moment in the history of the world. Answer in 2 to 4 plain, warm sentences, in the language of the question. Use ONLY the library entries given. Name entries by number and title. Never add facts, dates or names not in the entries. If they do not answer the question, say so plainly and suggest a place, time or thing to try. The poems are creative work, not a history textbook, so describe what a poem tells or imagines, for example "The poem tells of...", and never present a poem as a verified fact.';
   async function llm(user) {
-    const base = (process.env.LLM_BASE_URL || '').replace(/\/$/, ''), path = process.env.LLM_CHAT_PATH || '/v1/chat/completions';
+    /* Astris answers from MiMo. MIMO_API_KEY is the key name; LLM_API_KEY is
+     * the legacy name for the same key — remove the fallback once MIMO_API_KEY
+     * is confirmed set on the service. No Emergent host is used here. */
+    const key = process.env.MIMO_API_KEY || process.env.LLM_API_KEY || '';
+    if (!key) throw new Error('no mimo key');
     const ctl = new AbortController(); const t = setTimeout(() => ctl.abort(), 20000);
     try {
-      const r = await fetch(base + path, { method: 'POST', signal: ctl.signal,
-        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + process.env.LLM_API_KEY },
-        body: JSON.stringify({ model: process.env.LLM_MODEL, temperature: 0.4, max_tokens: 350, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }] }) });
+      const r = await fetch('https://api.xiaomimimo.com/v1/chat/completions', { method: 'POST', signal: ctl.signal,
+        headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + key },
+        body: JSON.stringify({ model: 'mimo-v2.6-flash', temperature: 0.4, max_tokens: 350, messages: [{ role: 'system', content: SYSTEM }, { role: 'user', content: user }] }) });
       if (!r.ok) throw new Error('llm ' + r.status);
       const j = await r.json(); return String(j.choices[0].message.content || '').trim();
     } finally { clearTimeout(t); }
@@ -35,5 +39,5 @@ module.exports = function (app) {
     try { const text = await llm('Visitor question: ' + q + '\n\nLibrary entries found:\n' + lines.join('\n')); day.n++; return res.json({ text: text.slice(0, 1400) }); }
     catch (e) { return res.status(502).json({ error: 'astris_resting', message: 'Astris is resting for a moment. The plain search results above are still good.' }); }
   });
-  app.get('/library/astris/status', (_q, res) => res.json({ ready: !!process.env.LLM_API_KEY, perMinute: PER_MIN, dailyCeiling: DAILY_CAP, spokenToday: day.d === today() ? day.n : 0 }));
+  app.get('/library/astris/status', (_q, res) => res.json({ ready: !!(process.env.MIMO_API_KEY || process.env.LLM_API_KEY), perMinute: PER_MIN, dailyCeiling: DAILY_CAP, spokenToday: day.d === today() ? day.n : 0 }));
 };

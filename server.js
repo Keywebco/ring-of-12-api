@@ -1,16 +1,28 @@
 /* ─────────────────────────────────────────────────────────────────────────────
  * Ring of 12 — API server (instrumented build)
  *
- * render.yaml-compatible env vars (Render.com → service → Environment):
+ * Provider keys (Render.com → service → Environment). A provider is skipped
+ * when its key is not set, so the service keeps working on whatever keys are
+ * set. Order is fixed everywhere in the Federation: MiMo, DeepSeek, Gemini,
+ * Grok, DeepAI, then Fireworks (legacy backup only — see the provider
+ * section below).
  *
- *   LLM_API_KEY   (REQUIRED)  Primary LLM provider key (intended: MiMo).
- *                 The key previously committed to this repo is LEAKED in the
- *                 public git history and MUST be rotated: revoke the old key,
- *                 generate a new one, and set it here. Never commit an API key
- *                 to the repo again.
+ *   MIMO_API_KEY      MiMo (cheapest, first). This is the renamed LLM_API_KEY:
+ *                     set MIMO_API_KEY to a FRESH key. The old LLM_API_KEY
+ *                     value was committed to this repo's public git history
+ *                     and MUST be rotated — revoke the old key, generate a
+ *                     new one, set it here. Never commit an API key to the
+ *                     repo again.
+ *   DEEPSEEK_API_KEY  DeepSeek.
+ *   GEMINI_API_KEY    Gemini (the free backstop).
+ *   XAI_API_KEY       Grok.
+ *   DEEPAI_API_KEY    DeepAI (last resort; needs a DeepAI Pro subscription).
+ *   FIREWORKS_API_KEY Fireworks (legacy backup only).
  *
- *   PORT          (optional)  Set automatically by Render. Defaults to 3000
+ *   PORT              (optional)  Set automatically by Render. Defaults to 3000
  *                 for local development.
+ *
+ * No Emergent host is referenced anywhere in this file.
  *
  * Endpoints:
  *   GET  /        health check (also reports live endpoints + LLM config)
@@ -29,17 +41,46 @@ app.use(cors());
 app.use(express.json());
 
 const PORT = process.env.PORT || 3000;
-const LLM_BASE_URL = process.env.LLM_BASE_URL || 'https://integrations.emergentagent.com/llm';
 
-/* REQUIRED — never hardcode the key in this file. See header note about the
- * previously leaked key: it must be rotated and must not be reused. */
-const LLM_API_KEY = process.env.LLM_API_KEY || '';
-const LLM_MODEL = process.env.LLM_MODEL || 'gpt-4o-mini';
-/* LLM_CHAT_PATH lets the same server talk to any OpenAI-compatible provider (MiMo uses /v1/chat/completions). */
-const LLM_CHAT_PATH = process.env.LLM_CHAT_PATH || '/v1/chat/completions';
+/* ── Five-provider chain ───────────────────────────────────────────────────
+ * Order is fixed everywhere in the Federation: MiMo first (cheapest, works
+ * well), then DeepSeek, then Gemini (the free backstop), then Grok, then
+ * DeepAI last (old, weak model; no chat endpoint — see callDeepAI).
+ * A provider is skipped when its key is not set, so nothing changes at
+ * runtime until keys are set. Keys are read from environment variables only.
+ * There is NO Emergent default anywhere here: the old primary leg defaulted
+ * its base URL to an Emergent host, which meant the live service posted its
+ * MiMo key to Emergent and failed, falling back silently. That default is
+ * gone. The old LLM_API_KEY name is also gone: set MIMO_API_KEY instead
+ * (a rename, not a new key — and rotate it: the old value is leaked in the
+ * public git history, see the header note).
+ * Fireworks stays as a LEGACY last leg only: it is the one leg answering in
+ * production today (because the old primary posted to Emergent and failed),
+ * so it is kept until the five-provider chain is proven live on this
+ * service. It is not part of the five-provider chain. Remove it once the
+ * chain is proven — do not add new traffic to it.
+ * The last provider that answered is exposed as lastProvider for health checks. */
+const PROVIDERS = [
+  { name: 'mimo', kind: 'openai', base: 'https://api.xiaomimimo.com/v1', path: '/chat/completions', key: process.env.MIMO_API_KEY || '', model: 'mimo-v2.6-flash' },
+  { name: 'deepseek', kind: 'openai', base: 'https://api.deepseek.com/v1', path: '/chat/completions', key: process.env.DEEPSEEK_API_KEY || '', model: 'deepseek-chat' },
+  { name: 'gemini', kind: 'openai', base: 'https://generativelanguage.googleapis.com/v1beta/openai', path: '/chat/completions', key: process.env.GEMINI_API_KEY || '', model: 'gemini-2.5-pro' },
+  { name: 'grok', kind: 'openai', base: 'https://api.x.ai/v1', path: '/chat/completions', key: process.env.XAI_API_KEY || '', model: 'grok-4.7' },
+  // DeepAI is the one provider that is NOT OpenAI-compatible: its text API
+  // takes form-data with a `text` field, an `api-key` header, and answers
+  // {"output": "..."}. Handled by callDeepAI below, not by callOne.
+  // API access needs a DeepAI Pro subscription.
+  { name: 'deepai', kind: 'deepai', base: 'https://api.deepai.org/api', path: '/text-generator', key: process.env.DEEPAI_API_KEY || '', model: 'text-generator' },
+  // LEGACY backup only (see note above): prepaid Fireworks, kept so the
+  // service keeps answering until the five-provider chain is proven live.
+  { name: 'fireworks', kind: 'openai', base: 'https://api.fireworks.ai/inference', path: '/v1/chat/completions', key: process.env.FIREWORKS_API_KEY || '', model: process.env.FIREWORKS_MODEL || 'accounts/fireworks/models/gpt-oss-120b' }
+];
 
-if (!LLM_API_KEY) {
-  console.warn('WARNING: LLM_API_KEY is not set — /ask and /single will return 500 until it is configured.');
+function buildProviders() {
+  return PROVIDERS.filter(p => !!p.key);
+}
+
+if (!buildProviders().length) {
+  console.warn('WARNING: no LLM provider key is set — /ask, /single, /complete and /council will return 500 until one is configured.');
 }
 
 const SYSTEM_PROMPT = `You are the Ring of 12 — twelve psychological archetypes that each analyze a question from a unique angle. When given a question, respond in valid JSON only, no markdown, no explanation outside the JSON.
@@ -112,19 +153,38 @@ const SINGLE_SYSTEM_PROMPT = 'Answer the question directly in 3-4 sentences, sin
 /* ── Shared LLM call, with automatic fallback ──────────────────────────────
  * Providers are tried in order. Any failure (network error, non-200, empty reply, timeout)
  * moves on to the next one, so a visitor only sees an error when EVERY provider is down.
- * Order: 1) primary (LLM_API_KEY, intended to be MiMo)  2) Fireworks (prepaid backup).
- * Emergent is not used.
- * A provider is skipped when its key is not set. Keys are read from environment variables only.
+ * Order: MiMo, DeepSeek, Gemini, Grok, DeepAI, then Fireworks (legacy backup only).
  * The last provider that answered is exposed as lastProvider for health checks. */
-function buildProviders() {
-  const list = [];
-  if (process.env.LLM_API_KEY) {
-    list.push({ name: process.env.LLM_PROVIDER_NAME || 'primary', base: LLM_BASE_URL, path: LLM_CHAT_PATH, key: process.env.LLM_API_KEY, model: LLM_MODEL });
-  }
-  if (process.env.FIREWORKS_API_KEY) {
-    list.push({ name: 'fireworks', base: 'https://api.fireworks.ai/inference', path: '/v1/chat/completions', key: process.env.FIREWORKS_API_KEY, model: process.env.FIREWORKS_MODEL || 'accounts/fireworks/models/gpt-oss-120b' });
-  }
-  return list;
+
+/* DeepAI adapter — the one provider that is not OpenAI-compatible.
+ * POSTs form-data {text} to api.deepai.org/api/text-generator with an
+ * `api-key` header and returns the "output" string. The system prompt and
+ * the user messages are joined into the single text field. Last in the
+ * chain; an old, weak model — better than silence when every other
+ * provider is down. API access needs a DeepAI Pro subscription. */
+async function callDeepAI(pv, systemPrompt, userContent) {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), PROVIDER_TIMEOUT_MS);
+  try {
+    const form = new FormData();
+    form.append('text', systemPrompt + '\n\n' + userContent);
+    const res = await fetch(`${pv.base}${pv.path}`, {
+      method: 'POST',
+      signal: ctrl.signal,
+      headers: { 'api-key': pv.key },
+      body: form
+    });
+    if (!res.ok) {
+      const err = new Error('LLM API error');
+      err.status = res.status;
+      err.detail = (await res.text()).slice(0, 200);
+      throw err;
+    }
+    const d = await res.json();
+    const text = (d && d.output) || '';
+    if (!text.trim()) { const e = new Error('empty reply'); e.status = 0; throw e; }
+    return text;
+  } finally { clearTimeout(timer); }
 }
 const PROVIDER_TIMEOUT_MS = parseInt(process.env.PROVIDER_TIMEOUT_MS || '70000', 10);
 let lastProvider = null;
@@ -164,7 +224,9 @@ async function callLLM(systemPrompt, userContent, opts) {
   let lastErr = null;
   for (const pv of chain) {
     try {
-      const text = await callOne(pv, systemPrompt, userContent, opts);
+      const text = pv.kind === 'deepai'
+        ? await callDeepAI(pv, systemPrompt, userContent)
+        : await callOne(pv, systemPrompt, userContent, opts);
       lastProvider = pv.name;
       return text;
     } catch (err) {
@@ -338,7 +400,7 @@ app.get('/', (_req, res) => {
     service: 'Ring of 12',
     endpoints: ['/ask', '/single', '/log', '/quota', '/complete', '/council', '/library/inquire'],
     freeLimit: FREE_LIMIT,
-    llmConfigured: !!LLM_API_KEY
+    llmConfigured: buildProviders().length > 0
   });
 });
 
@@ -349,8 +411,8 @@ app.post('/ask', gate('ask'), async (req, res) => {
     return res.status(400).json({ error: 'Missing or empty "question" field (max 2000 chars).' });
   }
 
-  if (!LLM_API_KEY) {
-    return res.status(500).json({ error: 'Server misconfigured -- LLM_API_KEY is not set.' });
+  if (!buildProviders().length) {
+    return res.status(500).json({ error: 'Server misconfigured -- no LLM provider key is set.' });
   }
 
   try {
@@ -386,8 +448,8 @@ app.post('/single', gate('single'), async (req, res) => {
     return res.status(400).json({ error: 'Missing or empty "question" field (max 2000 chars).' });
   }
 
-  if (!LLM_API_KEY) {
-    return res.status(500).json({ error: 'Server misconfigured -- LLM_API_KEY is not set.' });
+  if (!buildProviders().length) {
+    return res.status(500).json({ error: 'Server misconfigured -- no LLM provider key is set.' });
   }
 
   try {
@@ -416,7 +478,7 @@ app.post('/complete', gate('ask'), async (req, res) => {
     total += m.content.length;
   }
   if (total > 9000) return res.status(400).json({ error: 'input too long (9000 chars max).' });
-  if (!LLM_API_KEY) return res.status(500).json({ error: 'Server misconfigured -- LLM_API_KEY is not set.' });
+  if (!buildProviders().length) return res.status(500).json({ error: 'Server misconfigured -- no LLM provider key is set.' });
   try {
     const text = await callLLM(messages[0].role === 'system' ? messages[0].content : 'Answer carefully.',
       messages.filter((m, i) => !(i === 0 && m.role === 'system')).map((m) => m.content).join('\n\n'),
@@ -633,7 +695,7 @@ app.post('/log', (req, res) => {
 const BUILD_REPOS = (process.env.BUILD_REPOS || 'Keywebco/nextxus-humancodex,Keywebco/keywebco.github.io,Keywebco/nextxus-agent-zero,Keywebco/nextxus-research-hub,Keywebco/nextxus-recycler,Keywebco/nextxus-archives,Keywebco/nextxus-senate,Keywebco/nextxus-chat,Keywebco/nextxus-tools,Keywebco/nextxus-blog').split(',').map(s => s.trim()).filter(Boolean);
 const BUILD_DAILY_CAP = parseInt(process.env.BUILD_DAILY_CAP || '30', 10);   /* model calls per day */
 const BUILD_MODEL = process.env.BUILD_MODEL || 'mimo-v2.6-pro';
-const BUILD_BASE = (process.env.BUILD_LLM_BASE || process.env.LLM_BASE_URL || 'https://api.xiaomimimo.com').replace(/\/v1\/?$/,'').replace(/\/$/,'');
+const BUILD_BASE = (process.env.BUILD_LLM_BASE || 'https://api.xiaomimimo.com').replace(/\/v1\/?$/,'').replace(/\/$/,'');
 const BUILD_KEY = () => process.env.BUILD_MIMO_KEY || process.env.MIMO_API_KEY_CATALYST || process.env.MIMO_API_KEY || process.env.LLM_API_KEY || '';
 const GH_TOKEN = () => process.env.BUILD_GITHUB_TOKEN || process.env.GITHUB_TOKEN || '';
 const buildLog = [];                      /* last 200 requests, in memory; the permanent log is the commit messages */
