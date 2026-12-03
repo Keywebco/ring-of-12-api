@@ -5,8 +5,22 @@ services:
     buildCommand: npm install
     startCommand: node server.js
     envVars:
-      # REQUIRED: server.js reads LLM_API_KEY (primary provider, intended: MiMo).
-      - key: LLM_API_KEY
+      # Five-provider chain (server.js). A provider is skipped when its key
+      # is not set. Set MIMO_API_KEY to a FRESH key: the old LLM_API_KEY value
+      # was committed to this repo's public history and must be rotated.
+      - key: MIMO_API_KEY
+        sync: false
+      - key: DEEPSEEK_API_KEY
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: XAI_API_KEY
+        sync: false
+      - key: DEEPAI_API_KEY
+        sync: false
+      # Legacy backup only: the one leg answering in production today.
+      # Remove once the five-provider chain is proven live.
+      - key: FIREWORKS_API_KEY
         sync: false
       - key: PORT
         value: "3000"
