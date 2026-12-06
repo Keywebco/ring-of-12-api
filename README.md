@@ -16,4 +16,4 @@ Deployed on Render via `render.yaml` (web service `ring-of-12-api`, Node runtime
 - `package.json` — dependencies (`express`, `cors`), Node >= 18
 - `render.yaml` — Render deployment configuration
 
-Part of the [NextXus Federation](https://keywebco.github.io).
+Part of the [NextXus Federation](https://next-xus.net/).
