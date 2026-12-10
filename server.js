@@ -61,6 +61,12 @@ const PORT = process.env.PORT || 3000;
  * chain is proven — do not add new traffic to it.
  * The last provider that answered is exposed as lastProvider for health checks. */
 const PROVIDERS = [
+  // OpenRouter FREE router (Roger via Pontus, Dec 10, 2026). Easy tasks try it first and spend $0.
+  // 'openrouter/free' only picks free models. A 429 daily cap, 402, 403, 5xx or an empty reply falls
+  // through to MiMo, DeepSeek, Gemini and the rest, so the chain never fails closed. Hard tasks
+  // (opts.difficulty 'hard', maxTokens over 2500, or a prompt over 12000 chars) keep it last.
+  { name: 'openrouter', kind: 'openai', free: true, base: 'https://openrouter.ai/api/v1', path: '/chat/completions', key: process.env.OPENROUTER_API_KEY || '', model: 'openrouter/free',
+    headers: { 'HTTP-Referer': 'https://next-xus.net', 'X-Title': 'Next-Xus Ring of 12' }, extraBody: { reasoning: { enabled: false } } },
   { name: 'mimo', kind: 'openai', base: 'https://api.xiaomimimo.com/v1', path: '/chat/completions', key: process.env.MIMO_API_KEY || '', model: 'mimo-v2.6-flash' },
   { name: 'deepseek', kind: 'openai', base: 'https://api.deepseek.com/v1', path: '/chat/completions', key: process.env.DEEPSEEK_API_KEY || '', model: 'deepseek-chat' },
   { name: 'gemini', kind: 'openai', base: 'https://generativelanguage.googleapis.com/v1beta/openai', path: '/chat/completions', key: process.env.GEMINI_API_KEY || '', model: 'gemini-2.5-pro' },
@@ -153,7 +159,7 @@ const SINGLE_SYSTEM_PROMPT = 'Answer the question directly in 3-4 sentences, sin
 /* ── Shared LLM call, with automatic fallback ──────────────────────────────
  * Providers are tried in order. Any failure (network error, non-200, empty reply, timeout)
  * moves on to the next one, so a visitor only sees an error when EVERY provider is down.
- * Order: MiMo, DeepSeek, Gemini, Grok, DeepAI, then Fireworks (legacy backup only).
+ * Order: OpenRouter free (easy tasks first, hard tasks last), MiMo, DeepSeek, Gemini, Grok, DeepAI, then Fireworks (legacy backup only).
  * The last provider that answered is exposed as lastProvider for health checks. */
 
 /* DeepAI adapter — the one provider that is not OpenAI-compatible.
@@ -197,9 +203,10 @@ async function callOne(pv, systemPrompt, userContent, opts) {
     const llmRes = await fetch(`${pv.base}${pv.path}`, {
       method: 'POST',
       signal: ctrl.signal,
-      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${pv.key}` },
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${pv.key}`, ...(pv.headers || {}) },
       body: JSON.stringify({
         model: pv.model,
+        ...(pv.extraBody || {}),
         messages: [{ role: 'system', content: systemPrompt }, { role: 'user', content: userContent }],
         temperature: (opts && opts.temperature) != null ? opts.temperature : 0.8,
         max_tokens: (opts && opts.maxTokens) || 3000
@@ -218,8 +225,24 @@ async function callOne(pv, systemPrompt, userContent, opts) {
   } finally { clearTimeout(timer); }
 }
 
+const HARD_PROMPT_CHARS = 12000;
+const HARD_MAX_TOKENS = 2500;
+function taskIsHard(systemPrompt, userContent, opts) {
+  const d = String((opts && opts.difficulty) || '').toLowerCase();
+  if (d === 'hard') return true;
+  if (d === 'easy') return false;
+  return String(systemPrompt || '').length + String(userContent || '').length > HARD_PROMPT_CHARS
+    || ((opts && opts.maxTokens) || 3000) > HARD_MAX_TOKENS;
+}
+/* Free-first routing: easy tasks put free OpenRouter first; hard tasks put it last. */
+function orderChain(chain, hard) {
+  const free = chain.filter((p) => p.free);
+  const rest = chain.filter((p) => !p.free);
+  return hard ? [...rest, ...free] : [...free, ...rest];
+}
+
 async function callLLM(systemPrompt, userContent, opts) {
-  const chain = buildProviders();
+  const chain = orderChain(buildProviders(), taskIsHard(systemPrompt, userContent, opts));
   if (!chain.length) { const e = new Error('no provider configured'); e.status = 500; throw e; }
   let lastErr = null;
   for (const pv of chain) {

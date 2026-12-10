@@ -10,6 +10,8 @@ services:
       # was committed to this repo's public history and must be rotated.
       - key: MIMO_API_KEY
         sync: false
+      - key: OPENROUTER_API_KEY
+        sync: false
       - key: DEEPSEEK_API_KEY
         sync: false
       - key: GEMINI_API_KEY
