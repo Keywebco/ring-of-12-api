@@ -62,6 +62,7 @@ const os = require('node:os');
 const fsSync = require('node:fs');
 
 const DUMMY_KEYS = {
+  OPENROUTER_API_KEY: 'dummy-openrouter-key',
   MIMO_API_KEY: 'dummy-mimo-key',
   DEEPSEEK_API_KEY: 'dummy-deepseek-key',
   GEMINI_API_KEY: 'dummy-gemini-key',
@@ -111,17 +112,19 @@ async function getQuota(base) {
   return r.json();
 }
 
-test('Chain order is MiMo, DeepSeek, Gemini, Grok, DeepAI, Fireworks last', async () => {
+test('Chain order is OpenRouter free, MiMo, DeepSeek, Gemini, Grok, DeepAI, Fireworks last', async () => {
   const { child, base, logPath } = await spawnChainServer(Object.keys(DUMMY_KEYS), '');
   try {
     const quota = await getQuota(base);
-    assert.deepEqual(quota.providers, ['mimo', 'deepseek', 'gemini', 'grok', 'deepai', 'fireworks']);
+    assert.deepEqual(quota.providers, ['openrouter', 'mimo', 'deepseek', 'gemini', 'grok', 'deepai', 'fireworks']);
     const out = await postSingle(base, 'What is the capital of France?');
-    assert.equal(out.answer, 'ANSWER-FROM-MIMO');
+    assert.equal(out.answer, 'ANSWER-FROM-OPENROUTER');
     const hits = readHits(logPath);
     assert.equal(hits.length, 1);
-    assert.equal(hits[0].provider, 'mimo');
-    assert.equal(hits[0].authorization, 'Bearer dummy-mimo-key');
+    assert.equal(hits[0].provider, 'openrouter');
+    assert.equal(hits[0].authorization, 'Bearer dummy-openrouter-key');
+    assert.equal(hits[0].body.model, 'openrouter/free');
+    assert.deepEqual(hits[0].body.reasoning, { enabled: false });
   } finally {
     child.kill();
     try { fsSync.unlinkSync(logPath); } catch (e) { /* best-effort */ }
@@ -143,8 +146,29 @@ test('Providers with no key set are skipped from the chain', async () => {
   }
 });
 
-test('Failover: when MiMo fails, DeepSeek answers next', async () => {
-  const { child, base, logPath } = await spawnChainServer(Object.keys(DUMMY_KEYS), 'mimo');
+test('Failover: when OpenRouter (daily free cap, error or empty) fails, MiMo answers next; then DeepSeek', async () => {
+  const first = await spawnChainServer(Object.keys(DUMMY_KEYS), 'openrouter');
+  try {
+    const out = await postSingle(first.base, 'What is the capital of France?');
+    assert.equal(out.answer, 'ANSWER-FROM-MIMO');
+    assert.deepEqual(readHits(first.logPath).map((h) => h.provider), ['openrouter', 'mimo']);
+  } finally {
+    first.child.kill();
+    try { fsSync.unlinkSync(first.logPath); } catch (e) { /* best-effort */ }
+  }
+  const { child, base, logPath } = await spawnChainServer(Object.keys(DUMMY_KEYS), 'openrouter,mimo');
+  try {
+    const out = await postSingle(base, 'What is the capital of France?');
+    assert.equal(out.answer, 'ANSWER-FROM-DEEPSEEK');
+    assert.deepEqual(readHits(logPath).map((h) => h.provider), ['openrouter', 'mimo', 'deepseek']);
+  } finally {
+    child.kill();
+    try { fsSync.unlinkSync(logPath); } catch (e) { /* best-effort */ }
+  }
+});
+
+test('Failover: when MiMo fails (OpenRouter not set), DeepSeek answers next', async () => {
+  const { child, base, logPath } = await spawnChainServer(Object.keys(DUMMY_KEYS).filter((k) => k !== 'OPENROUTER_API_KEY'), 'mimo');
   try {
     const out = await postSingle(base, 'What is the capital of France?');
     assert.equal(out.answer, 'ANSWER-FROM-DEEPSEEK');
@@ -177,4 +201,12 @@ test('DeepAI adapter sends the full question as form-data text and returns the o
     child.kill();
     try { fsSync.unlinkSync(logPath); } catch (e) { /* best-effort */ }
   }
+});
+
+test('Free-first routing helpers: hard tasks keep OpenRouter last; DeepSeek stays in place', () => {
+  // server.js starts a listener on require, so check the source text instead of importing it.
+  const src = fsSync.readFileSync(path.join(__dirname, 'server.js'), 'utf8');
+  assert.match(src, /name: 'openrouter'[^\n]*free: true/);
+  assert.match(src, /hard \? \[\.\.\.rest, \.\.\.free\] : \[\.\.\.free, \.\.\.rest\]/);
+  assert.match(src, /name: 'deepseek'[^\n]*key: process\.env\.DEEPSEEK_API_KEY[^\n]*model: 'deepseek-chat'/);
 });

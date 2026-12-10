@@ -15,6 +15,7 @@ const LOG = process.env.RING_TEST_STUB_LOG || '';
 const FAIL = new Set(String(process.env.RING_TEST_STUB_FAIL || '').split(',').map((s) => s.trim()).filter(Boolean));
 
 const BY_HOST = {
+  'openrouter.ai': 'openrouter',
   'api.xiaomimimo.com': 'mimo',
   'api.deepseek.com': 'deepseek',
   'generativelanguage.googleapis.com': 'gemini',
@@ -43,7 +44,8 @@ globalThis.fetch = async (url, init) => {
   try { host = new URL(u).hostname; } catch (e) { host = ''; }
   const provider = BY_HOST[host] || 'unknown';
   const headers = (init && init.headers) || {};
-  const hit = { provider, url: u, authorization: headers.Authorization || null, apiKey: headers['api-key'] || null, text: null };
+  const hit = { provider, url: u, authorization: headers.Authorization || null, apiKey: headers['api-key'] || null, text: null, body: null };
+  try { if (init && typeof init.body === 'string') hit.body = JSON.parse(init.body); } catch (e) { hit.body = null; }
   if (provider === 'deepai' && init && init.body && typeof init.body.get === 'function') {
     hit.text = init.body.get('text');
   }
