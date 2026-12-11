@@ -3,9 +3,9 @@
  *
  * Provider keys (Render.com → service → Environment). A provider is skipped
  * when its key is not set, so the service keeps working on whatever keys are
- * set. Order is fixed everywhere in the Federation: MiMo, DeepSeek, Gemini,
- * Grok, DeepAI, then Fireworks (legacy backup only — see the provider
- * section below).
+ * set. Order: OpenRouter free, MiMo, DeepSeek, Gemini, then Fireworks (legacy
+ * backup only — see the provider section below). Grok/xAI and DeepAI were
+ * removed on Dec 11, 2026 (Roger: Federation AIs never use Grok).
  *
  *   MIMO_API_KEY      MiMo (cheapest, first). This is the renamed LLM_API_KEY:
  *                     set MIMO_API_KEY to a FRESH key. The old LLM_API_KEY
@@ -15,8 +15,6 @@
  *                     repo again.
  *   DEEPSEEK_API_KEY  DeepSeek.
  *   GEMINI_API_KEY    Gemini (the free backstop).
- *   XAI_API_KEY       Grok.
- *   DEEPAI_API_KEY    DeepAI (last resort; needs a DeepAI Pro subscription).
  *   FIREWORKS_API_KEY Fireworks (legacy backup only).
  *
  *   PORT              (optional)  Set automatically by Render. Defaults to 3000
@@ -44,8 +42,7 @@ const PORT = process.env.PORT || 3000;
 
 /* ── Five-provider chain ───────────────────────────────────────────────────
  * Order is fixed everywhere in the Federation: MiMo first (cheapest, works
- * well), then DeepSeek, then Gemini (the free backstop), then Grok, then
- * DeepAI last (old, weak model; no chat endpoint — see callDeepAI).
+ * well), then DeepSeek, then Gemini (the free backstop). Grok and DeepAI are removed.
  * A provider is skipped when its key is not set, so nothing changes at
  * runtime until keys are set. Keys are read from environment variables only.
  * There is NO Emergent default anywhere here: the old primary leg defaulted
@@ -70,12 +67,6 @@ const PROVIDERS = [
   { name: 'mimo', kind: 'openai', base: 'https://api.xiaomimimo.com/v1', path: '/chat/completions', key: process.env.MIMO_API_KEY || '', model: 'mimo-v2.6-flash' },
   { name: 'deepseek', kind: 'openai', base: 'https://api.deepseek.com/v1', path: '/chat/completions', key: process.env.DEEPSEEK_API_KEY || '', model: 'deepseek-chat' },
   { name: 'gemini', kind: 'openai', base: 'https://generativelanguage.googleapis.com/v1beta/openai', path: '/chat/completions', key: process.env.GEMINI_API_KEY || '', model: 'gemini-2.5-pro' },
-  { name: 'grok', kind: 'openai', base: 'https://api.x.ai/v1', path: '/chat/completions', key: process.env.XAI_API_KEY || '', model: 'grok-4.7' },
-  // DeepAI is the one provider that is NOT OpenAI-compatible: its text API
-  // takes form-data with a `text` field, an `api-key` header, and answers
-  // {"output": "..."}. Handled by callDeepAI below, not by callOne.
-  // API access needs a DeepAI Pro subscription.
-  { name: 'deepai', kind: 'deepai', base: 'https://api.deepai.org/api', path: '/text-generator', key: process.env.DEEPAI_API_KEY || '', model: 'text-generator' },
   // LEGACY backup only (see note above): prepaid Fireworks, kept so the
   // service keeps answering until the five-provider chain is proven live.
   { name: 'fireworks', kind: 'openai', base: 'https://api.fireworks.ai/inference', path: '/v1/chat/completions', key: process.env.FIREWORKS_API_KEY || '', model: process.env.FIREWORKS_MODEL || 'accounts/fireworks/models/gpt-oss-120b' }
@@ -159,39 +150,9 @@ const SINGLE_SYSTEM_PROMPT = 'Answer the question directly in 3-4 sentences, sin
 /* ── Shared LLM call, with automatic fallback ──────────────────────────────
  * Providers are tried in order. Any failure (network error, non-200, empty reply, timeout)
  * moves on to the next one, so a visitor only sees an error when EVERY provider is down.
- * Order: OpenRouter free (easy tasks first, hard tasks last), MiMo, DeepSeek, Gemini, Grok, DeepAI, then Fireworks (legacy backup only).
+ * Order: OpenRouter free (easy tasks first, hard tasks last), MiMo, DeepSeek, Gemini, then Fireworks (legacy backup only).
  * The last provider that answered is exposed as lastProvider for health checks. */
 
-/* DeepAI adapter — the one provider that is not OpenAI-compatible.
- * POSTs form-data {text} to api.deepai.org/api/text-generator with an
- * `api-key` header and returns the "output" string. The system prompt and
- * the user messages are joined into the single text field. Last in the
- * chain; an old, weak model — better than silence when every other
- * provider is down. API access needs a DeepAI Pro subscription. */
-async function callDeepAI(pv, systemPrompt, userContent) {
-  const ctrl = new AbortController();
-  const timer = setTimeout(() => ctrl.abort(), PROVIDER_TIMEOUT_MS);
-  try {
-    const form = new FormData();
-    form.append('text', systemPrompt + '\n\n' + userContent);
-    const res = await fetch(`${pv.base}${pv.path}`, {
-      method: 'POST',
-      signal: ctrl.signal,
-      headers: { 'api-key': pv.key },
-      body: form
-    });
-    if (!res.ok) {
-      const err = new Error('LLM API error');
-      err.status = res.status;
-      err.detail = (await res.text()).slice(0, 200);
-      throw err;
-    }
-    const d = await res.json();
-    const text = (d && d.output) || '';
-    if (!text.trim()) { const e = new Error('empty reply'); e.status = 0; throw e; }
-    return text;
-  } finally { clearTimeout(timer); }
-}
 const PROVIDER_TIMEOUT_MS = parseInt(process.env.PROVIDER_TIMEOUT_MS || '70000', 10);
 let lastProvider = null;
 const providerFails = {};
@@ -247,9 +208,7 @@ async function callLLM(systemPrompt, userContent, opts) {
   let lastErr = null;
   for (const pv of chain) {
     try {
-      const text = pv.kind === 'deepai'
-        ? await callDeepAI(pv, systemPrompt, userContent)
-        : await callOne(pv, systemPrompt, userContent, opts);
+      const text = await callOne(pv, systemPrompt, userContent, opts);
       lastProvider = pv.name;
       return text;
     } catch (err) {

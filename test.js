@@ -53,7 +53,7 @@ test('Ring of 12 starts and answers its status routes without keys', async () =>
  * loaded with `node -r` before start.js), so no provider is ever contacted
  * and no real key is used: every provider answers from dummy data and every
  * hit is logged. Dummy keys only.
- *   1. Provider order: MiMo, DeepSeek, Gemini, Grok, DeepAI, Fireworks last.
+ *   1. Provider order: OpenRouter free, MiMo, DeepSeek, Gemini, Fireworks last.
  *   2. Skip-when-unset: providers with no key are skipped.
  *   3. Failover: when the first provider fails, the next one answers.
  *   4. DeepAI adapter: the form-data `text` field carries the full question,
@@ -112,11 +112,11 @@ async function getQuota(base) {
   return r.json();
 }
 
-test('Chain order is OpenRouter free, MiMo, DeepSeek, Gemini, Grok, DeepAI, Fireworks last', async () => {
+test('Chain order is OpenRouter free, MiMo, DeepSeek, Gemini, Fireworks last (XAI and DEEPAI keys in the env are ignored)', async () => {
   const { child, base, logPath } = await spawnChainServer(Object.keys(DUMMY_KEYS), '');
   try {
     const quota = await getQuota(base);
-    assert.deepEqual(quota.providers, ['openrouter', 'mimo', 'deepseek', 'gemini', 'grok', 'deepai', 'fireworks']);
+    assert.deepEqual(quota.providers, ['openrouter', 'mimo', 'deepseek', 'gemini', 'fireworks']);
     const out = await postSingle(base, 'What is the capital of France?');
     assert.equal(out.answer, 'ANSWER-FROM-OPENROUTER');
     const hits = readHits(logPath);
@@ -131,11 +131,11 @@ test('Chain order is OpenRouter free, MiMo, DeepSeek, Gemini, Grok, DeepAI, Fire
   }
 });
 
-test('Providers with no key set are skipped from the chain', async () => {
-  const { child, base, logPath } = await spawnChainServer(['MIMO_API_KEY', 'GEMINI_API_KEY', 'DEEPAI_API_KEY'], '');
+test('Providers with no key set are skipped from the chain; Grok/DeepAI keys never create a leg', async () => {
+  const { child, base, logPath } = await spawnChainServer(['MIMO_API_KEY', 'GEMINI_API_KEY', 'DEEPAI_API_KEY', 'XAI_API_KEY'], '');
   try {
     const quota = await getQuota(base);
-    assert.deepEqual(quota.providers, ['mimo', 'gemini', 'deepai']);
+    assert.deepEqual(quota.providers, ['mimo', 'gemini']);
     const out = await postSingle(base, 'What is the capital of France?');
     assert.equal(out.answer, 'ANSWER-FROM-MIMO');
     const hits = readHits(logPath);
@@ -180,23 +180,12 @@ test('Failover: when MiMo fails (OpenRouter not set), DeepSeek answers next', as
   }
 });
 
-test('DeepAI adapter sends the full question as form-data text and returns the output', async () => {
-  const question = 'What is the capital of France for the DeepAI check?';
-  const { child, base, logPath } = await spawnChainServer(['DEEPAI_API_KEY'], '');
+test('Grok and DeepAI are gone: only XAI and DEEPAI keys set means no provider and no outbound call', async () => {
+  const { child, base, logPath } = await spawnChainServer(['DEEPAI_API_KEY', 'XAI_API_KEY'], '');
   try {
     const quota = await getQuota(base);
-    assert.deepEqual(quota.providers, ['deepai']);
-    const out = await postSingle(base, question);
-    assert.match(out.answer, /DEEPAI-ANSWER/);
-    assert.ok(out.answer.includes(question), 'the DeepAI output should carry the full question');
-    assert.ok(out.answer.includes('single perspective'), 'the text field should include the system prompt');
-    const hits = readHits(logPath);
-    assert.equal(hits.length, 1);
-    assert.equal(hits[0].provider, 'deepai');
-    assert.equal(hits[0].apiKey, 'dummy-deepai-key');
-    assert.ok(hits[0].text && hits[0].text.includes(question), 'the form-data text field should carry the full question');
-    assert.ok(hits[0].text.includes('single perspective'), 'the form-data text field should include the system prompt');
-    assert.ok(hits[0].text.trim().length > 0, 'the form-data text field must not be blank');
+    assert.deepEqual(quota.providers, []);
+    assert.equal(readHits(logPath).length, 0);
   } finally {
     child.kill();
     try { fsSync.unlinkSync(logPath); } catch (e) { /* best-effort */ }
